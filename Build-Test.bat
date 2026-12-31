@@ -1,6 +1,6 @@
 set GOOS=windows
 set GOARCH=amd64
-set GOEXPERIMENT=jsonv2
+set GOEXPERIMENT=jsonv2,simd
 
 set CGO_ENABLED=0
 

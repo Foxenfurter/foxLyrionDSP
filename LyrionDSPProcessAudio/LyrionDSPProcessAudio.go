@@ -1,7 +1,6 @@
 package LyrionDSPProcessAudio
 
 import (
-	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -23,276 +22,117 @@ import (
 
 	"github.com/Foxenfurter/foxAudioLib/foxFilters"
 	"github.com/Foxenfurter/foxAudioLib/foxUtils"
-	"github.com/Foxenfurter/foxLyrionDSP/LyrionClient"
 	"github.com/Foxenfurter/foxLyrionDSP/LyrionDSPSettings"
 )
 
 const packageName = "LyrionDSPProcessAudio"
 
 type AudioProcessor struct {
-	Decoder           *foxAudioDecoder.AudioDecoder
-	Encoder           *foxAudioEncoder.AudioEncoder
-	Logger            *foxLog.Logger
-	Config            *LyrionDSPSettings.ClientConfig
-	Convolvers        []*foxConvolver.PartitionedConvolver
-	TempFilterPath    string
-	cachePath         string
-	previousTrackPath string
-	AppSettings       *LyrionDSPSettings.AppSettings
-	Args              *LyrionDSPSettings.Arguments
-	Impulse           [][]float64
-	SaveImpulse       bool
-	PEQImpulse        []float64
-	Delay             *foxFilters.Delay
-	ReuseFilter       bool
-	ProcessingMode    foxUtils.ProcessingMode
-	gainCh            chan *LyrionClient.TrackGainResult
-	gainCancel        context.CancelFunc // cancels any in-flight gain request
-	ReplayGainData    *LyrionClient.TrackGainResult
-	ReplayGain        float64 // resolved gain to apply
-	DefaultReplayGain float64 // default gain if no LMS data available
-	PreviousTrackURL  string
-	PreviousTrackGain float64
-	PreviousAlbumGain *float64 // persisted across tracks for smart gain
-	PreviousAlbumID   string   // album ID of the previous track, for remote album detection
-	Crossfeed         *foxFilters.CrossfeedProcessor
-	crossfeedState    *foxFilters.CrossfeedState
-	CombinedGain      float64
+	Decoder        *foxAudioDecoder.AudioDecoder
+	Encoder        *foxAudioEncoder.AudioEncoder
+	Logger         *foxLog.Logger
+	Config         *LyrionDSPSettings.ClientConfig
+	Convolvers     []*foxConvolver.PartitionedConvolver
+	TempFilterPath string
+	cachePath      string
+	AppSettings    *LyrionDSPSettings.AppSettings
+	Args           *LyrionDSPSettings.Arguments
+	Impulse        [][]float64
+	SaveImpulse    bool
+	PEQImpulse     []float64
+	Delay          *foxFilters.Delay
+	ReuseFilter    bool
+	ProcessingMode foxUtils.ProcessingMode
+	ReplayGain     float64 // resolved gain to apply
+	Crossfeed      *foxFilters.CrossfeedProcessor
+	crossfeedState *foxFilters.CrossfeedState
+	CombinedGain   float64
 	//FIRStrengthNorm   float64
 	ChannelGains []float64
 }
 
-const CACHE_VERSION = 5 // Increment when changing convolver type
+const CACHE_VERSION = 6 // Increment when changing convolver type
 type DSPResidualsCache struct {
-	Version           int
-	SampleRate        int
-	NumChannels       int
-	ExpiryTime        int64             // When this cache expires
-	DelayBuffers      *foxFilters.Delay // Full delay buffers for all channels
-	ConvolverStates   [][]byte          // Full encoded state
-	PreviousAlbumGain *float64          //
-	PreviousAlbumID   string            // *** NEW *** Album ID of the previous track, for remote album detection
-	CrossfeedState    *foxFilters.CrossfeedState
+	Version         int
+	SampleRate      int
+	NumChannels     int
+	ExpiryTime      int64             // When this cache expires
+	DelayBuffers    *foxFilters.Delay // Full delay buffers for all channels
+	ConvolverStates [][]byte          // Full encoded state
+	CrossfeedState  *foxFilters.CrossfeedState
 }
 
-// PreviousTrackCache persists only the track identity and gain resolved at the
-// START of the previous invocation (immediately after PrepareChannelGains).
-// Written unconditionally so skipped tracks are captured.
-type PreviousTrackCache struct {
-	TrackURL  string
-	TrackGain float64
-}
-
-// StartGainRetrieval fires the async LMS gain query - call before Initialize()
-func (ap *AudioProcessor) StartGainRetrieval() {
-	const functionName = "StartGainRetrieval"
-	errorText := fmt.Sprintf("%s:%s: ", packageName, functionName)
-
-	// Cancel any previous in-flight request and drain its channel so
-	// the old goroutine can unblock and exit cleanly.
-	if ap.gainCancel != nil {
-		ap.gainCancel()
-		ap.gainCancel = nil
-	}
-	if ap.gainCh != nil {
-		// Non-blocking drain — goroutine may already have sent or may be mid-send
-		select {
-		case <-ap.gainCh:
-		default:
-		}
-		ap.gainCh = nil
-	}
-
-	port := 9000
-	if ap.AppSettings.LMSPort != "" {
-		fmt.Sscan(ap.AppSettings.LMSPort, &port)
-	}
-	host := "localhost"
-	playerID := ap.Args.ClientID
-
-	ap.gainCh = make(chan *LyrionClient.TrackGainResult, 1)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	ap.gainCancel = cancel // stored so next call can cancel this one
-
-	go func() {
-		defer cancel() // also self-cancel when done, safe to call multiple times
-		ap.Logger.Debug(errorText + "Starting track gain retrieval for player: " + playerID)
-
-		result, err := LyrionClient.New(host, port).GetCurrentTrackGain(ctx, playerID)
-		if err != nil {
-			if ctx.Err() != nil {
-				ap.Logger.Debug(errorText + "Gain retrieval cancelled or timed out")
-			} else {
-				ap.Logger.Error(errorText + "Error retrieving track gain: " + err.Error())
-			}
-			// Non-blocking send — if gainCh was already replaced (another skip
-			// happened), this channel has no reader and we must not block.
-			select {
-			case ap.gainCh <- nil:
-			default:
-			}
-			return
-		}
-		ap.Logger.Debug(errorText + "url: " + result.URL +
-			" track_gain: " + fmtGain(result.TrackGain) +
-			" album_gain: " + fmtGain(result.AlbumGain))
-
-		select {
-		case ap.gainCh <- result:
-		default:
-			// Channel replaced by a newer skip; result is stale, discard it
-			ap.Logger.Debug(errorText + "Gain result discarded (superseded by newer request)")
-		}
-	}()
-}
-
-// ResolveGain blocks until the gain result is available then stores it on the processor
-// call after Initialize() and before ProcessAudio()
+// ResolveReplayGain picks the gain to apply from the track's gains, which the plugin puts on the
+// command line (--replaygain) as the stream starts. The engine never asks LMS for them: on Windows
+// LMS can be blocked waiting for our first output, so it could not answer.
 func (ap *AudioProcessor) ResolveReplayGain() {
 	const functionName = "ResolveReplayGain"
 	errorText := fmt.Sprintf("%s:%s: ", packageName, functionName)
-	ap.DefaultReplayGain = ap.Config.ReplayGain.FixedGain
 
-	if ap.gainCh == nil {
-		ap.Logger.Debug(errorText + "No gain retrieval in progress - defaulting to DefaultReplayGain")
-		ap.ReplayGain = ap.DefaultReplayGain
-		return
-	}
-
-	ap.ReplayGainData = <-ap.gainCh
-
-	//
-	if ap.PreviousTrackURL == ap.Args.TrackURL &&
-		ap.PreviousTrackURL != "" &&
-		ap.PreviousTrackGain != 0 {
-		ap.ReplayGain = ap.PreviousTrackGain
-		// Drain the in-flight request so the goroutine exits cleanly
-
-		ap.Logger.Debug(errorText + fmt.Sprintf("Resolved ReplayGain: %.2f dB (same track repeated)", ap.ReplayGain))
-		// the values in the cache remain unchanged.
-		return
-	}
-
-	if ap.ReplayGainData == nil {
-		ap.Logger.Debug(errorText + "No gain result available - defaulting to DefaultReplayGain")
-		ap.ReplayGain = ap.DefaultReplayGain
-		ap.PreviousAlbumGain = nil
-		ap.PreviousTrackURL = ap.Args.TrackURL
-		ap.PreviousTrackGain = ap.ReplayGain
+	gains := ap.Args.ReplayGain
+	if gains == nil {
+		ap.ReplayGain = ap.Config.ReplayGain.FixedGain
+		ap.Logger.Debug(errorText + fmt.Sprintf("Resolved ReplayGain: %.2f dB (default, no gains on the command line)", ap.ReplayGain))
 		return
 	}
 
 	ap.Logger.Debug(errorText +
-		" track_gain: " + fmtGain(ap.ReplayGainData.TrackGain) +
-		" track_peak: " + fmtGain(ap.ReplayGainData.TrackPeak) +
-		" album_gain: " + fmtGain(ap.ReplayGainData.AlbumGain) +
-		" album_peak: " + fmtGain(ap.ReplayGainData.AlbumPeak) +
-		" album_match: " + fmt.Sprintf("%v", ap.ReplayGainData.AlbumMatch) +
-		" next_track_gain: " + fmtGain(ap.ReplayGainData.NextTrackGain) +
-		" next_album_gain: " + fmtGain(ap.ReplayGainData.NextAlbumGain))
+		" track_gain: " + fmtGain(gains.TrackGain) +
+		" track_peak: " + fmtGain(gains.TrackPeak) +
+		" album_gain: " + fmtGain(gains.AlbumGain) +
+		" album_peak: " + fmtGain(gains.AlbumPeak) +
+		" album_match: " + fmt.Sprintf("%v", gains.AlbumMatch))
 
-	gainSource := "default"
-
-	// Spotify normalisation is baked in pre-LMS - apply fixed offset and return
-	if strings.HasPrefix(ap.ReplayGainData.URL, "spotify://") {
-		ap.ReplayGain = ap.Config.ReplayGain.SpotifyGain
-		gainSource = "spotify"
-		ap.PreviousTrackURL = ap.Args.TrackURL
-		ap.PreviousTrackGain = ap.ReplayGain
-		ap.Logger.Debug(errorText + fmt.Sprintf("Resolved ReplayGain: %.2f dB (%s)", ap.ReplayGain, gainSource))
-		return
-	}
-
-	mode := ap.Config.ReplayGain.Mode
-	if mode == 0 {
-		mode = 3 // treat unconfigured as smart gain
-	}
-
-	currentAlbumGain := ap.ReplayGainData.AlbumGain
-	nextAlbumGain := ap.ReplayGainData.NextAlbumGain
-	// *** NEW HELPER (local to the switch) ***
-	// albumIDMatch is true when the current track carries an album identifier and
-	// that identifier is shared with either the previous or next track.
-	// Used to detect album context for remote tracks that lack embedded album gain.
-	albumIDMatch := ap.ReplayGainData.AlbumID != "" &&
-		(ap.ReplayGainData.AlbumID == ap.PreviousAlbumID ||
-			ap.ReplayGainData.AlbumID == ap.ReplayGainData.NextAlbumID)
-	ap.Logger.Debug(errorText + fmt.Sprintf("Album ID match: %v (current '%s', previous '%s', next '%s')", albumIDMatch, ap.ReplayGainData.AlbumID, ap.PreviousAlbumID, ap.ReplayGainData.NextAlbumID))
-	switch mode {
-	case 1:
-		// Track gain only - ignore album gain entirely
-		if ap.ReplayGainData.TrackGain != nil {
-			ap.ReplayGain = *ap.ReplayGainData.TrackGain
-			gainSource = "track"
-		} else {
-			ap.ReplayGain = ap.DefaultReplayGain
-			gainSource = "default (no track gain)"
-		}
-		ap.PreviousAlbumGain = nil
-		ap.PreviousAlbumID = "" // add this
-
-	case 2:
-		if currentAlbumGain != nil && ap.ReplayGainData.AlbumMatch {
-			ap.ReplayGain = *currentAlbumGain
-			gainSource = "album (strict match)"
-			ap.PreviousAlbumGain = currentAlbumGain
-		} else if albumIDMatch { // *** MISSING - needs to be added here ***
-			ap.ReplayGain = ap.DefaultReplayGain
-			gainSource = "default (album context via ID, no gain data)"
-			ap.PreviousAlbumGain = nil
-		} else if ap.ReplayGainData.TrackGain != nil {
-			ap.ReplayGain = *ap.ReplayGainData.TrackGain
-			gainSource = "track (no album match)"
-			ap.PreviousAlbumGain = nil
-		} else {
-			ap.ReplayGain = ap.DefaultReplayGain
-			gainSource = "default (no gain data)"
-			ap.PreviousAlbumGain = nil
-		}
-		ap.PreviousAlbumID = ap.ReplayGainData.AlbumID
-	default:
-		// Mode 3: smart gain - use album gain if available from either neighbour,
-		// no strict sequence check, neighbour album gain comparison is sufficient
-		if currentAlbumGain != nil {
-			if ap.PreviousAlbumGain != nil && *ap.PreviousAlbumGain == *currentAlbumGain {
-				ap.ReplayGain = *currentAlbumGain
-				gainSource = "album (matched previous)"
-			} else if nextAlbumGain != nil && *nextAlbumGain == *currentAlbumGain {
-				ap.ReplayGain = *currentAlbumGain
-				gainSource = "album (matched next)"
-			} else if ap.ReplayGainData.TrackGain != nil {
-				ap.ReplayGain = *ap.ReplayGainData.TrackGain
-				gainSource = "track"
-			} else {
-				ap.ReplayGain = ap.DefaultReplayGain
-				gainSource = "default (no track gain)"
-			}
-			ap.PreviousAlbumGain = currentAlbumGain
-			ap.PreviousAlbumID = ap.ReplayGainData.AlbumID //
-		} else {
-			// currentAlbumGain == nil
-			// *** NEW: if album ID links this track to a neighbour, use default gain
-			//         so the whole album gets the same attenuation ***
-			if albumIDMatch {
-				ap.ReplayGain = ap.DefaultReplayGain
-				gainSource = "default (album context via ID, no gain data)"
-			} else if ap.ReplayGainData.TrackGain != nil {
-				ap.ReplayGain = *ap.ReplayGainData.TrackGain
-				gainSource = "track (no album gain)"
-			} else {
-				ap.ReplayGain = ap.DefaultReplayGain
-				gainSource = "default (no gain data)"
-			}
-			ap.PreviousAlbumGain = nil
-			// *** NEW ***
-			ap.PreviousAlbumID = ap.ReplayGainData.AlbumID
-		}
-	}
-	ap.PreviousTrackURL = ap.Args.TrackURL
-	ap.PreviousTrackGain = ap.ReplayGain
-
+	var gainSource string
+	ap.ReplayGain, gainSource = pickReplayGain(gains, &ap.Config.ReplayGain)
 	ap.Logger.Debug(errorText + fmt.Sprintf("Resolved ReplayGain: %.2f dB (%s)", ap.ReplayGain, gainSource))
+}
+
+// pickReplayGain chooses the gain in dB and says where it came from. Modes follow LMS:
+//
+//	1 track only: the track gain
+//	2 album only: the album gain, whatever the neighbouring tracks
+//	3 smart (default): the album gain when played in album order, else the track gain
+//
+// Where LMS would use an album gain but the album has none, a track beside another of its album
+// (AlbumMatch, which the plugin only reports for remote tracks in this case) takes the fixed gain,
+// so the whole album keeps its relative levels. The fixed gain also applies when there is no gain.
+func pickReplayGain(gains *LyrionDSPSettings.TrackGains, config *LyrionDSPSettings.ReplayGainConfig) (float64, string) {
+	// Spotify normalisation is baked in pre-LMS - apply fixed offset
+	if gains.Spotify {
+		return config.SpotifyGain, "spotify"
+	}
+
+	trackOnly := config.Mode == 1
+	albumOnly := config.Mode == 2
+
+	if !trackOnly {
+		if gains.AlbumGain != nil && (albumOnly || gains.AlbumMatch) {
+			peak := gains.AlbumPeak
+			if peak == nil {
+				peak = gains.TrackPeak
+			}
+			return capByPeak(*gains.AlbumGain, peak, "album")
+		}
+		if gains.AlbumGain == nil && gains.AlbumMatch {
+			return config.FixedGain, "default (album context, no album gain)"
+		}
+	}
+	if gains.TrackGain != nil {
+		return capByPeak(*gains.TrackGain, gains.TrackPeak, "track")
+	}
+	return config.FixedGain, "default (no gain data)"
+}
+
+// capByPeak lowers a gain that would take the peak past full scale, as LMS's preventClipping does.
+// A missing or non-positive peak leaves the gain as it is.
+func capByPeak(gain float64, peak *float64, source string) (float64, string) {
+	if peak != nil && *peak > 0 {
+		if limit := -20 * math.Log10(*peak); limit < gain {
+			return limit, fmt.Sprintf("%s, capped from %.2f dB by peak %.6f", source, gain, *peak)
+		}
+	}
+	return gain, source
 }
 
 func fmtGain(f *float64) string {
@@ -357,7 +197,6 @@ func (ap *AudioProcessor) PrepareChannelGains() {
 			" : channel gain left %.6f, right %.6f", channelGains[0], channelGains[1]))
 	}
 	ap.ChannelGains = channelGains
-	go ap.SavePreviousTrack()
 }
 
 func linearToDBFS(linear float64) float64 {
@@ -457,7 +296,6 @@ func (ap *AudioProcessor) Initialize() error {
 	// initialise delay
 	myTempReader := new(foxAudioDecoder.AudioDecoder)
 	ap.cachePath = filepath.Join(ap.AppSettings.TempDataFolder, "dsp_residuals_"+ap.Args.CleanClientID+".gob")
-	ap.previousTrackPath = filepath.Join(ap.AppSettings.TempDataFolder, "previous_track_"+ap.Args.CleanClientID+".gob")
 	ap.Delay = foxFilters.NewDelay(ap.Decoder.NumChannels, float64(targetSampleRate))
 	//var myBuffer [][]float64
 	myDelayChannel := 0
@@ -483,8 +321,6 @@ func (ap *AudioProcessor) Initialize() error {
 		ap.Delay.AddDelay(myDelayChannel, delayMS)
 
 	}
-	// load any gain from previous track
-	ap.LoadPreviousTrack()
 	// Initialise Convolvers
 
 	//used for normalization - may need to add this as a configurable item in the future
@@ -1156,41 +992,6 @@ func calculateExpiryTime(trackDuration float64, processingTime float64) int64 {
 	return time.Now().Add(expiryDuration).Unix()
 }
 
-func (ap *AudioProcessor) SavePreviousTrack() {
-	cache := PreviousTrackCache{
-		TrackURL:  ap.Args.TrackURL,
-		TrackGain: ap.ReplayGain,
-	}
-	file, err := os.Create(ap.previousTrackPath)
-	if err != nil {
-		ap.Logger.Warn("SavePreviousTrack: failed to create file: " + err.Error())
-		return
-	}
-	defer file.Close()
-	if err := gob.NewEncoder(file).Encode(cache); err != nil {
-		ap.Logger.Warn("SavePreviousTrack: encode error: " + err.Error())
-	}
-	ap.Logger.Debug(fmt.Sprintf("SavePreviousTrack: saved URL=%s gain=%.2f dB", cache.TrackURL, cache.TrackGain))
-}
-
-func (ap *AudioProcessor) LoadPreviousTrack() {
-	file, err := os.Open(ap.previousTrackPath)
-	if err != nil {
-		// Normal on first run
-		ap.Logger.Debug("LoadPreviousTrack: no previous track file: " + err.Error())
-		return
-	}
-	defer file.Close()
-	var cache PreviousTrackCache
-	if err := gob.NewDecoder(file).Decode(&cache); err != nil {
-		ap.Logger.Warn("LoadPreviousTrack: decode error: " + err.Error())
-		return
-	}
-	ap.PreviousTrackURL = cache.TrackURL
-	ap.PreviousTrackGain = cache.TrackGain
-	ap.Logger.Debug(fmt.Sprintf("LoadPreviousTrack: URL=%s gain=%.2f dB", ap.PreviousTrackURL, ap.PreviousTrackGain))
-}
-
 func (ap *AudioProcessor) SaveDSPResiduals(Duration float64, processingTime float64) error {
 	// Encode only the STATE (not the filter)
 	convolverStates := make([][]byte, len(ap.Convolvers))
@@ -1204,15 +1005,13 @@ func (ap *AudioProcessor) SaveDSPResiduals(Duration float64, processingTime floa
 	}
 
 	cache := DSPResidualsCache{
-		Version:           CACHE_VERSION,
-		SampleRate:        ap.Decoder.SampleRate,
-		NumChannels:       ap.Decoder.NumChannels,
-		ExpiryTime:        calculateExpiryTime(Duration, processingTime),
-		ConvolverStates:   convolverStates,
-		DelayBuffers:      ap.Delay,
-		PreviousAlbumGain: ap.PreviousAlbumGain,
-		PreviousAlbumID:   ap.PreviousAlbumID, // *** NEW ***
-		CrossfeedState:    ap.Crossfeed.SaveState(),
+		Version:         CACHE_VERSION,
+		SampleRate:      ap.Decoder.SampleRate,
+		NumChannels:     ap.Decoder.NumChannels,
+		ExpiryTime:      calculateExpiryTime(Duration, processingTime),
+		ConvolverStates: convolverStates,
+		DelayBuffers:    ap.Delay,
+		CrossfeedState:  ap.Crossfeed.SaveState(),
 	}
 
 	return ap.saveCacheToFile(cache)
@@ -1262,8 +1061,6 @@ func (ap *AudioProcessor) LoadDSPResiduals() error {
 	}
 
 	ap.Delay = cache.DelayBuffers
-	ap.PreviousAlbumGain = cache.PreviousAlbumGain
-	ap.PreviousAlbumID = cache.PreviousAlbumID
 	ap.crossfeedState = cache.CrossfeedState
 
 	// Restore only the STATE (filter already loaded)

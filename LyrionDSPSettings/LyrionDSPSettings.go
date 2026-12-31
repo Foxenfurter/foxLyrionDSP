@@ -83,6 +83,10 @@ Options:
   --skip=MM:SS[.FFF]  Skip to a time position (e.g., 01:23 or 01:23.456)
   --trackurl=URL      URL for remote album detection (optional)
   --maxSampleRate=N   Maximum supported sample rate for Player (optional)
+  --replaygain=TRACK:TRACKPEAK:ALBUM:ALBUMPEAK:MATCH
+                      Track's ReplayGain: gains in dB, peaks as a fraction of full scale, empty for none;
+                      MATCH is 1 when played beside another track of its album, else 0 (optional)
+  --replaygain=spotify  Apply the player's Spotify gain (optional)
   --debug             Enable debug logging
 
 
@@ -127,8 +131,6 @@ type AppSettings struct {
 	SettingsDataFolder string `json:"settingsDataFolder"`
 	ImpulseDataFolder  string `json:"impulseDataFolder"`
 	TempDataFolder     string `json:"tempDataFolder"`
-	LMSHost            string `json:"lmsHost"`
-	LMSPort            string `json:"lmsPort"`
 }
 
 // appConfigWrapper is used to parse the nested JSON structure
@@ -189,6 +191,7 @@ type Arguments struct {
 	StartTime       time.Duration // Change to time.Duration for output
 	TrackURL        string        // Optional URL for detecting whether track has changed for gain re-use
 	MaxSampleRate   int           // Optional max sample rate supported by Player, for resampling if needed
+	ReplayGain      *TrackGains   // Track's ReplayGain as supplied by the plugin, nil if not supplied
 	Debug           bool
 }
 
@@ -336,6 +339,12 @@ func parseArgs(args *Arguments) error {
 					return fmt.Errorf("invalid value for --maxsamplerate: %w", err)
 				}
 				args.MaxSampleRate = val
+			case "replaygain":
+				gains, err := parseTrackGains(value)
+				if err != nil {
+					return fmt.Errorf("invalid value for --replaygain: %w", err)
+				}
+				args.ReplayGain = gains
 			case "debug":
 				args.Debug = true
 			default:

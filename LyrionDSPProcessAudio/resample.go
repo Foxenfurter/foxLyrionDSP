@@ -1,0 +1,74 @@
+package LyrionDSPProcessAudio
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/Foxenfurter/foxAudioLib/foxAudioEncoder/foxAdapterEncoder"
+	"github.com/Foxenfurter/foxAudioLib/foxStreamResampler"
+)
+
+const maxFlacRate = 384000
+
+// outputRate returns the rate to process and send a source at: its own, unless the player
+// (playerMax, 0 if not limited) or the output format cannot take it.
+func outputRate(sourceRate, playerMax int, format string) int {
+	rate := sourceRate
+	switch strings.ToUpper(format) {
+	case "MP3":
+		return foxAdapterEncoder.MP3SampleRate(sourceRate, playerMax)
+	case "FLC":
+		rate = min(rate, maxFlacRate)
+	}
+	if playerMax > 0 {
+		rate = min(rate, playerMax)
+	}
+	return rate
+}
+
+// setupResampler sets ProcRate and, if the source is at another rate, the resampler that takes it
+// there ahead of the DSP. The filter is flat to 40 kHz, or to 91% of the band at 48 kHz and below.
+func (ap *AudioProcessor) setupResampler() error {
+	ap.ProcRate = outputRate(ap.Decoder.SampleRate, ap.Args.MaxSampleRate, ap.Args.OutputFormat)
+	if ap.ProcRate == ap.Decoder.SampleRate {
+		return nil
+	}
+	filter := foxStreamResampler.Choice{Length: foxStreamResampler.Wide, Phase: foxStreamResampler.Linear}
+	r, err := foxStreamResampler.New(ap.Decoder.SampleRate, ap.ProcRate, ap.Decoder.NumChannels, filter, filter)
+	if err != nil {
+		return err
+	}
+	ap.Resampler = r
+	ap.Logger.Debug(fmt.Sprintf("%s:setupResampler: %d => %d Hz, filter %s, vector loops %t",
+		packageName, r.InRate, r.OutRate, r.Choice, foxStreamResampler.SIMD()))
+	return nil
+}
+
+// resampledSize converts an output size in bytes from the source's rate to ProcRate, in whole frames.
+func (ap *AudioProcessor) resampledSize(size int64, frameBytes int) int64 {
+	if ap.Resampler == nil || frameBytes == 0 {
+		return size
+	}
+	frames := float64(size/int64(frameBytes)) * float64(ap.ProcRate) / float64(ap.Decoder.SampleRate)
+	return int64(math.Round(frames)) * int64(frameBytes)
+}
+
+// resampleStage resamples the decoder's output, or passes it straight through. The last output needs input that is
+// yet to come (0.8 ms of it at 96 kHz, 2.7 ms at 48 kHz), so it is held in the state saved for the next track, which
+// starts with it. That makes a gapless join seamless; if nothing follows, that much of the end is not heard.
+func (ap *AudioProcessor) resampleStage(in chan [][]float64, buffer int) chan [][]float64 {
+	if ap.Resampler == nil {
+		return in
+	}
+	out := make(chan [][]float64, buffer)
+	go func() {
+		defer close(out)
+		for block := range in {
+			if resampled := ap.Resampler.Process(block); len(resampled) > 0 && len(resampled[0]) > 0 {
+				out <- resampled
+			}
+		}
+	}()
+	return out
+}

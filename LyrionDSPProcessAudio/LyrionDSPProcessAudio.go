@@ -19,6 +19,7 @@ import (
 	foxConvolver "github.com/Foxenfurter/foxAudioLib/foxConvolverPartition"
 	"github.com/Foxenfurter/foxAudioLib/foxLog"
 	"github.com/Foxenfurter/foxAudioLib/foxResampler"
+	"github.com/Foxenfurter/foxAudioLib/foxStreamResampler"
 
 	"github.com/Foxenfurter/foxAudioLib/foxFilters"
 	"github.com/Foxenfurter/foxAudioLib/foxUtils"
@@ -49,9 +50,11 @@ type AudioProcessor struct {
 	CombinedGain   float64
 	//FIRStrengthNorm   float64
 	ChannelGains []float64
+	Resampler    *foxStreamResampler.Upsampler // nil when the source is already at ProcRate
+	ProcRate     int                           // rate of the DSP and the output
 }
 
-const CACHE_VERSION = 6 // Increment when changing convolver type
+const CACHE_VERSION = 7 // Increment when changing convolver type
 type DSPResidualsCache struct {
 	Version         int
 	SampleRate      int
@@ -60,6 +63,7 @@ type DSPResidualsCache struct {
 	DelayBuffers    *foxFilters.Delay // Full delay buffers for all channels
 	ConvolverStates [][]byte          // Full encoded state
 	CrossfeedState  *foxFilters.CrossfeedState
+	Resampler       []byte // nil when the track was not resampled
 }
 
 // ResolveReplayGain picks the gain to apply from the track's gains, which the plugin puts on the
@@ -284,7 +288,11 @@ func (ap *AudioProcessor) Initialize() error {
 		ap.Decoder.BitDepth = ap.Decoder.AdapterDecoder.BitDepth
 	}*/
 	ap.Logger.Debug(errorText + fmt.Sprintf("Decoder initialised: SampleRate=%d, NumChannels=%d, BitDepth=%d", ap.Decoder.SampleRate, ap.Decoder.NumChannels, ap.Decoder.BitDepth))
-	targetSampleRate := ap.Decoder.SampleRate
+	if err := ap.setupResampler(); err != nil {
+		ap.Encoder = &foxAudioEncoder.AudioEncoder{}
+		return err
+	}
+	targetSampleRate := ap.ProcRate
 	// we use the processing Mode and the sample rate to create appropriate buffer sizes using a util function.
 	ap.Decoder.ConfigureFrameSize(ap.ProcessingMode)
 	foxConvolver.ProcessingMode = ap.ProcessingMode
@@ -327,6 +335,7 @@ func (ap *AudioProcessor) Initialize() error {
 	// Approx -0.5 dBFS
 	//targetLevel := 1.0
 	saveImpulse := false
+	dryDelay := 0 // samples of silence put before the impulse
 	myTempFirFilter := ""
 	baseFileName := ""
 
@@ -360,13 +369,22 @@ func (ap *AudioProcessor) Initialize() error {
 			} else {
 
 				//baseFileName = baseFileName + "_" + fmt.Sprintf("%d", targetSampleRate) + ".wav"
-				baseFileName = baseFileName + "_" + ap.Args.CleanClientID + "_" + fmt.Sprintf("%d", targetSampleRate) + ".wav"
+				baseFileName = baseFileName + "_" + ap.Args.CleanClientID + "_" + fmt.Sprintf("%d", targetSampleRate) + "_v3.wav"
 				myTempFirFilter = filepath.Join(ap.AppSettings.TempDataFolder, baseFileName)
 
 				//inputFile string, outputFile string, targetSampleRate int, targetBitDepth int, myLogger *foxLog.Logger
 				// try and load resampled file first
 				ap.Logger.Debug(errorText + "Trying resampled Impulse First : " + myTempFirFilter)
 				ap.Impulse, err = myTempReader.LoadFiletoSampleBuffer(myTempFirFilter, "WAV", ap.Logger)
+				// one with silence before it is saved under its own name, so that this is known when it is reloaded
+				leadFirFilter := strings.TrimSuffix(myTempFirFilter, ".wav") + "_lead.wav"
+				if err != nil && strings.Contains(err.Error(), "does not exist") {
+					if impulse, leadErr := myTempReader.LoadFiletoSampleBuffer(leadFirFilter, "WAV", ap.Logger); leadErr == nil {
+						ap.Impulse, err = impulse, nil
+						myTempFirFilter = leadFirFilter
+						dryDelay = foxResampler.LeadSamples(targetSampleRate)
+					}
+				}
 				if err != nil {
 					// if that fails then try with original file
 					if strings.Contains(err.Error(), "does not exist") {
@@ -375,11 +393,15 @@ func (ap *AudioProcessor) Initialize() error {
 
 						myResampler := foxResampler.NewResampler()
 						myResampler.ToSampleRate = targetSampleRate
-						myResampler.SOXPath = ap.AppSettings.SoxExe
 
 						ap.Impulse, err = myResampler.ReadnResampleFile2Buffer(ap.Config.FIRWavFile)
 						if err != nil {
 							ap.Logger.Warn(errorText + "Error loading impulse: " + err.Error())
+						}
+						if myResampler.LeadAdded {
+							dryDelay = foxResampler.LeadSamples(targetSampleRate)
+							myTempFirFilter = leadFirFilter
+							ap.Logger.Debug(errorText + fmt.Sprintf("Impulse peaks at its start: %d samples of silence put first", dryDelay))
 						}
 						// remove silence and background noise from impulse
 
@@ -413,7 +435,7 @@ func (ap *AudioProcessor) Initialize() error {
 		// test an amended combine filters which handles all the complex logic around the different cases of FIR and PEQ filters being present or not, and also handles normalization and resampling of the filters as needed
 		ap.Logger.Debug("Combine Filters")
 
-		firImpulse := foxFilters.ApplyFIRStrengthToImpulse(ap.Impulse, ap.Config.FIRStrength)
+		firImpulse := foxFilters.ApplyFIRStrengthToImpulse(ap.Impulse, ap.Config.FIRStrength, dryDelay)
 
 		myConvolvers, err := foxFilters.CombineFilters(firImpulse, myPEQ, ap.Decoder.NumChannels, targetSampleRate, ap.Logger)
 
@@ -475,7 +497,7 @@ func (ap *AudioProcessor) Initialize() error {
 	// Create the encoder with the appropriate type
 	ap.Encoder = &foxAudioEncoder.AudioEncoder{
 		Type:                outputFormat, // "WAV", "PCM", "FLC", "MP3"
-		SampleRate:          ap.Decoder.SampleRate,
+		SampleRate:          ap.ProcRate,
 		BitDepth:            ap.Args.OutBits, // ignored by adapter, used only for WAV/PCM
 		NumChannels:         ap.Decoder.NumChannels,
 		PlayerMaxSampleRate: ap.Args.MaxSampleRate,
@@ -487,6 +509,7 @@ func (ap *AudioProcessor) Initialize() error {
 	if outputFormat == "WAV" || outputFormat == "PCM" {
 		if ap.Decoder.Size != 0 {
 			ap.Encoder.Size = int64(ap.Decoder.Size) * int64(ap.Args.OutBits) / int64(ap.Decoder.BitDepth)
+			ap.Encoder.Size = ap.resampledSize(ap.Encoder.Size, ap.Args.OutBits/8*ap.Decoder.NumChannels)
 			maxSafeSize := int64(math.MaxUint32) - 36
 			if ap.Encoder.Size > maxSafeSize {
 				ap.Encoder.Size = 0
@@ -575,7 +598,7 @@ func (ap *AudioProcessor) ProcessAudio() {
 	ap.Logger.Debug(errorText + "Setup Audio Channels")
 
 	wg.Add(1)
-	go ap.channelSplitter(DecodedSamplesChannel, audioChannels, &wg)
+	go ap.channelSplitter(ap.resampleStage(DecodedSamplesChannel, decodedBuffer), audioChannels, &wg)
 
 	// Convolution setup
 	ap.Logger.Debug(errorText + "Setting up Channel Convolver...")
@@ -893,7 +916,7 @@ func (ap *AudioProcessor) ByPassProcess() {
 			wg.Done()
 			ap.Logger.Debug(errorText + fmt.Sprintf("Encoding Done... %d", exitCode))
 		}()
-		err := ap.Encoder.EncodeSamplesChannel(DecodedSamplesChannel)
+		err := ap.Encoder.EncodeSamplesChannel(ap.resampleStage(DecodedSamplesChannel, 1))
 		if err != nil {
 			if isPipe {
 				switch {
@@ -1006,12 +1029,19 @@ func (ap *AudioProcessor) SaveDSPResiduals(Duration float64, processingTime floa
 
 	cache := DSPResidualsCache{
 		Version:         CACHE_VERSION,
-		SampleRate:      ap.Decoder.SampleRate,
+		SampleRate:      ap.ProcRate,
 		NumChannels:     ap.Decoder.NumChannels,
 		ExpiryTime:      calculateExpiryTime(Duration, processingTime),
 		ConvolverStates: convolverStates,
 		DelayBuffers:    ap.Delay,
 		CrossfeedState:  ap.Crossfeed.SaveState(),
+	}
+	if ap.Resampler != nil {
+		state, err := ap.Resampler.State()
+		if err != nil {
+			return err
+		}
+		cache.Resampler = state
 	}
 
 	return ap.saveCacheToFile(cache)
@@ -1050,7 +1080,7 @@ func (ap *AudioProcessor) LoadDSPResiduals() error {
 		return err
 	}
 
-	if cache.SampleRate != ap.Decoder.SampleRate ||
+	if cache.SampleRate != ap.ProcRate ||
 		cache.NumChannels != ap.Decoder.NumChannels ||
 		time.Now().Unix() > cache.ExpiryTime {
 		return fmt.Errorf("cache invalid")
@@ -1062,6 +1092,12 @@ func (ap *AudioProcessor) LoadDSPResiduals() error {
 
 	ap.Delay = cache.DelayBuffers
 	ap.crossfeedState = cache.CrossfeedState
+
+	if ap.Resampler != nil && cache.Resampler != nil {
+		if err := ap.Resampler.SetState(cache.Resampler); err != nil {
+			ap.Logger.Debug(errorText + "Resampler starts afresh: " + err.Error())
+		}
+	}
 
 	// Restore only the STATE (filter already loaded)
 	for i := range ap.Convolvers {

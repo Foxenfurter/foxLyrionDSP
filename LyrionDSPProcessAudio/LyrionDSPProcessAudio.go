@@ -299,7 +299,7 @@ func (ap *AudioProcessor) Initialize() error {
 
 	// Reader used to load pre-computer filter, delay tails and filter tails from previously played track
 	ap.ReuseFilter = false
-	ap.TempFilterPath = filepath.Join(ap.AppSettings.TempDataFolder, "filter_"+ap.Args.CleanClientID+"_"+fmt.Sprintf("%d", targetSampleRate)+".gob")
+	ap.TempFilterPath = filepath.Join(ap.AppSettings.TempDataFolder, "filter_"+ap.Args.CleanClientID+"_"+fmt.Sprintf("%d", targetSampleRate)+"_v4.gob")
 
 	// initialise delay
 	myTempReader := new(foxAudioDecoder.AudioDecoder)
@@ -369,7 +369,7 @@ func (ap *AudioProcessor) Initialize() error {
 			} else {
 
 				//baseFileName = baseFileName + "_" + fmt.Sprintf("%d", targetSampleRate) + ".wav"
-				baseFileName = baseFileName + "_" + ap.Args.CleanClientID + "_" + fmt.Sprintf("%d", targetSampleRate) + "_v3.wav"
+				baseFileName = baseFileName + "_" + ap.Args.CleanClientID + "_" + fmt.Sprintf("%d", targetSampleRate) + "_v4.wav"
 				myTempFirFilter = filepath.Join(ap.AppSettings.TempDataFolder, baseFileName)
 
 				//inputFile string, outputFile string, targetSampleRate int, targetBitDepth int, myLogger *foxLog.Logger
@@ -405,7 +405,7 @@ func (ap *AudioProcessor) Initialize() error {
 						}
 						// remove silence and background noise from impulse
 
-						ap.Impulse, err = foxFilters.CleanUpImpulse(ap.Impulse, targetSampleRate, -70.0, ap.Logger)
+						ap.Impulse, err = foxFilters.CleanUpImpulse(ap.Impulse, targetSampleRate, -80.0, ap.Logger)
 						if err != nil {
 							ap.Logger.Warn(errorText + "Error cleaning impulse: " + err.Error())
 						}

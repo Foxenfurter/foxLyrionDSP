@@ -81,7 +81,7 @@ Options:
   --bitsin=N          Input bit depth (required when --formatin=PCM)
   --channels=N        Number of audio channels (required when --formatin=PCM)
   --skip=MM:SS[.FFF]  Skip to a time position (e.g., 01:23 or 01:23.456)
-  --trackurl=URL      URL for remote album detection (optional)
+  --trackurl=URL      The track's URL, used to match it with the next one for gapless playback (optional)
   --maxSampleRate=N   Maximum supported sample rate for Player (optional)
   --replaygain=TRACK:TRACKPEAK:ALBUM:ALBUMPEAK:MATCH
                       Track's ReplayGain: gains in dB, peaks as a fraction of full scale, empty for none;
@@ -189,7 +189,7 @@ type Arguments struct {
 	PCMChannels     int
 	skipTime        string        // Change to string for input and local only
 	StartTime       time.Duration // Change to time.Duration for output
-	TrackURL        string        // Optional URL for detecting whether track has changed for gain re-use
+	TrackURL        string        // Optional URL, saved with the DSP state so that only the track after this one uses it
 	MaxSampleRate   int           // Optional max sample rate supported by Player, for resampling if needed
 	ReplayGain      *TrackGains   // Track's ReplayGain as supplied by the plugin, nil if not supplied
 	Debug           bool
@@ -259,17 +259,20 @@ func parseArgs(args *Arguments) error {
 		if strings.HasPrefix(arg, "--") {
 			flagName := strings.ToLower(arg[2:]) // Remove "--" and lowercase
 			value := ""
+			raw := "" // the value as given, not in lower case
 
 			// Check for equals sign
 			if strings.Contains(flagName, "=") {
 				parts := strings.SplitN(flagName, "=", 2)
 				flagName = parts[0]
 				value = parts[1]
+				_, raw, _ = strings.Cut(arg, "=")
 			} else {
 				// No equals – if this flag requires a value, take next arg
 				if !noValueFlags[flagName] {
 					if i+1 < len(os.Args) && !strings.HasPrefix(os.Args[i+1], "--") {
 						value = os.Args[i+1]
+						raw = value
 						i++ // skip the value in next iteration
 					} else {
 						return fmt.Errorf("flag --%s requires a value", flagName)
@@ -332,7 +335,7 @@ func parseArgs(args *Arguments) error {
 			case "skip":
 				args.skipTime = value
 			case "trackurl":
-				args.TrackURL = value
+				args.TrackURL = raw
 			case "maxsamplerate":
 				val, err := strconv.Atoi(value)
 				if err != nil {

@@ -56,18 +56,24 @@ func (ap *AudioProcessor) resampledSize(size int64, frameBytes int) int64 {
 
 // resampleStage resamples the decoder's output, or passes it straight through. The last output needs input that is
 // yet to come (0.8 ms of it at 96 kHz, 2.7 ms at 48 kHz), so it is held in the state saved for the next track, which
-// starts with it. That makes a gapless join seamless; if nothing follows, that much of the end is not heard.
+// starts with it. That makes a gapless join seamless. If nothing follows, playOut sends it and plays the filters out.
 func (ap *AudioProcessor) resampleStage(in chan [][]float64, buffer int) chan [][]float64 {
-	if ap.Resampler == nil {
+	if ap.Resampler == nil && !ap.gapless.note.ok {
 		return in
 	}
 	out := make(chan [][]float64, buffer)
 	go func() {
 		defer close(out)
 		for block := range in {
-			if resampled := ap.Resampler.Process(block); len(resampled) > 0 && len(resampled[0]) > 0 {
-				out <- resampled
+			if ap.Resampler != nil {
+				block = ap.Resampler.Process(block)
 			}
+			if len(block) > 0 && len(block[0]) > 0 {
+				out <- block
+			}
+		}
+		if !ap.endHold() {
+			ap.playOut(out)
 		}
 	}()
 	return out

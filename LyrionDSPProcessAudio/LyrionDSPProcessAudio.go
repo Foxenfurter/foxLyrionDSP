@@ -52,9 +52,10 @@ type AudioProcessor struct {
 	ChannelGains []float64
 	Resampler    *foxStreamResampler.Upsampler // nil when the source is already at ProcRate
 	ProcRate     int                           // rate of the DSP and the output
+	gapless      gaplessState
 }
 
-const CACHE_VERSION = 7 // Increment when changing convolver type
+const CACHE_VERSION = 8 // Increment when changing convolver type
 type DSPResidualsCache struct {
 	Version         int
 	SampleRate      int
@@ -63,7 +64,9 @@ type DSPResidualsCache struct {
 	DelayBuffers    *foxFilters.Delay // Full delay buffers for all channels
 	ConvolverStates [][]byte          // Full encoded state
 	CrossfeedState  *foxFilters.CrossfeedState
-	Resampler       []byte // nil when the track was not resampled
+	Resampler       []byte    // nil when the track was not resampled
+	TrackURL        string    // the track that saved this
+	Gains           []float64 // its channel gains
 }
 
 // ResolveReplayGain picks the gain to apply from the track's gains, which the plugin puts on the
@@ -304,6 +307,7 @@ func (ap *AudioProcessor) Initialize() error {
 	// initialise delay
 	myTempReader := new(foxAudioDecoder.AudioDecoder)
 	ap.cachePath = filepath.Join(ap.AppSettings.TempDataFolder, "dsp_residuals_"+ap.Args.CleanClientID+".gob")
+	ap.gaplessStart()
 	ap.Delay = foxFilters.NewDelay(ap.Decoder.NumChannels, float64(targetSampleRate))
 	//var myBuffer [][]float64
 	myDelayChannel := 0
@@ -509,7 +513,9 @@ func (ap *AudioProcessor) Initialize() error {
 	if outputFormat == "WAV" || outputFormat == "PCM" {
 		if ap.Decoder.Size != 0 {
 			ap.Encoder.Size = int64(ap.Decoder.Size) * int64(ap.Args.OutBits) / int64(ap.Decoder.BitDepth)
-			ap.Encoder.Size = ap.resampledSize(ap.Encoder.Size, ap.Args.OutBits/8*ap.Decoder.NumChannels)
+			frameBytes := ap.Args.OutBits / 8 * ap.Decoder.NumChannels
+			ap.Encoder.Size = ap.resampledSize(ap.Encoder.Size, frameBytes)
+			ap.Encoder.Size = max(0, ap.Encoder.Size+int64(ap.gaplessFrames()*frameBytes))
 			maxSafeSize := int64(math.MaxUint32) - 36
 			if ap.Encoder.Size > maxSafeSize {
 				ap.Encoder.Size = 0
@@ -1016,6 +1022,9 @@ func calculateExpiryTime(trackDuration float64, processingTime float64) int64 {
 }
 
 func (ap *AudioProcessor) SaveDSPResiduals(Duration float64, processingTime float64) error {
+	if !ap.endHold() {
+		return nil // played out, nothing is left for the next track
+	}
 	// Encode only the STATE (not the filter)
 	convolverStates := make([][]byte, len(ap.Convolvers))
 	for i, conv := range ap.Convolvers {
@@ -1035,6 +1044,8 @@ func (ap *AudioProcessor) SaveDSPResiduals(Duration float64, processingTime floa
 		ConvolverStates: convolverStates,
 		DelayBuffers:    ap.Delay,
 		CrossfeedState:  ap.Crossfeed.SaveState(),
+		TrackURL:        ap.Args.TrackURL,
+		Gains:           ap.ChannelGains,
 	}
 	if ap.Resampler != nil {
 		state, err := ap.Resampler.State()
@@ -1071,33 +1082,43 @@ func (ap *AudioProcessor) loadCacheFromFile(filePath string) (*DSPResidualsCache
 	return &cache, nil
 }
 
+// readDSPResiduals reads the last track's state and checks that it fits this track.
+func (ap *AudioProcessor) readDSPResiduals() (*DSPResidualsCache, error) {
+	cache, err := ap.loadCacheFromFile(ap.cachePath)
+	if err != nil {
+		return nil, err
+	}
+	if cache.Version != CACHE_VERSION {
+		return nil, fmt.Errorf("cache version mismatch: got %d, want %d",
+			cache.Version, CACHE_VERSION)
+	}
+	if cache.SampleRate != ap.ProcRate || cache.NumChannels != ap.Decoder.NumChannels {
+		return nil, fmt.Errorf("cache invalid")
+	}
+	return cache, nil
+}
+
 // For RESIDUALS CACHE (dsp_residuals_*.gob) - state only
 func (ap *AudioProcessor) LoadDSPResiduals() error {
 	const functionName = "LoadDSPResiduals"
 	errorText := fmt.Sprintf("%s:%s: ", packageName, functionName)
-	cache, err := ap.loadCacheFromFile(ap.cachePath)
-	if err != nil {
-		return err
+	cache := ap.gapless.last // read by gaplessStart
+	if !ap.gapless.note.ok {
+		var err error
+		if cache, err = ap.readDSPResiduals(); err != nil {
+			return err
+		}
+		if time.Now().Unix() > cache.ExpiryTime {
+			return fmt.Errorf("cache invalid")
+		}
+		ap.restoreResampler(cache)
 	}
-
-	if cache.SampleRate != ap.ProcRate ||
-		cache.NumChannels != ap.Decoder.NumChannels ||
-		time.Now().Unix() > cache.ExpiryTime {
-		return fmt.Errorf("cache invalid")
-	}
-	if cache.Version != CACHE_VERSION {
-		return fmt.Errorf("cache version mismatch: got %d, want %d",
-			cache.Version, CACHE_VERSION)
+	if cache == nil {
+		return nil // this track does not continue the last one
 	}
 
 	ap.Delay = cache.DelayBuffers
 	ap.crossfeedState = cache.CrossfeedState
-
-	if ap.Resampler != nil && cache.Resampler != nil {
-		if err := ap.Resampler.SetState(cache.Resampler); err != nil {
-			ap.Logger.Debug(errorText + "Resampler starts afresh: " + err.Error())
-		}
-	}
 
 	// Restore only the STATE (filter already loaded)
 	for i := range ap.Convolvers {

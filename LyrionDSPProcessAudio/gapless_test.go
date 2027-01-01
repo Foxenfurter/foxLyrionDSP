@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -262,5 +263,78 @@ func TestReadGaplessNote(t *testing.T) {
 	want := gaplessNote{ok: true, continues: true, follows: true, prev: url, this: trackFormat{44100, 2}, next: trackFormat{96000, 1}}
 	if got := readGaplessNote(path); got != want {
 		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// Each track must be heard at its own gain, its decay included, whatever gain the next one has.
+func TestEachTrackKeepsItsGain(t *testing.T) {
+	for _, c := range []struct {
+		first, second, playerMax int
+		note                     bool
+	}{
+		{44100, 44100, 0, true},
+		{44100, 44100, 0, false},
+		{96000, 96000, 48000, true},
+		{96000, 192000, 48000, true}, // the source rate changes, the output rate does not
+		{96000, 48000, 48000, true},
+		{48000, 96000, 48000, true},
+	} {
+		what := fmt.Sprintf("%d then %d Hz, note %v", c.first, c.second, c.note)
+		f1, f2 := fmt.Sprintf("%d:2", c.first), fmt.Sprintf("%d:2", c.second)
+		a, b := tone(60003*c.first/48000), tone(50000*c.second/48000)
+		const gainA, gainB = -3.0, -15.0
+		newPlayer := func() *player {
+			p := newPlayer(t)
+			p.rate = c.playerMax
+			p.play("x", c.first, a[:9000], 0, note(0, 0, "", f1, ""))
+			return p
+		}
+		// each alone, played out to its end, to be added together
+		start := len(a) * 48000 / c.first
+		if c.playerMax == 0 {
+			start = len(a)
+		}
+		aloneA, aloneB := a, b
+		if c.first == c.second {
+			// one stream: silence in place of the other track, as the resampler works across the join
+			aloneA = append(slices.Clone(a), make([]float64, len(b))...)
+			aloneB = append(make([]float64, len(a)), b...)
+			start = 0
+		}
+		wantA := newPlayer().play("a", c.first, aloneA, gainA, note(0, 0, "", f1, ""))
+		wantB := newPlayer().play("b", c.second, aloneB, gainB, note(0, 0, "", f2, ""))
+
+		noteA, noteB := note(0, 1, "", f1, f2), note(1, 0, "a", f2, "")
+		if !c.note {
+			noteA, noteB = "", ""
+		}
+		p := newPlayer()
+		got := p.play("a", c.first, a, gainA, noteA)
+		got = append(got, p.play("b", c.second, b, gainB, noteB)...)
+
+		want := make([]float64, max(len(wantA), start+len(wantB)))
+		copy(want, wantA)
+		for i, v := range wantB {
+			want[start+i] += v
+		}
+		if !c.note {
+			want = want[:len(got)]
+		}
+		compare(t, what, got, want)
+	}
+}
+
+func TestJoinFactors(t *testing.T) {
+	for _, c := range []struct{ last, now, want []float64 }{
+		{[]float64{0.5, 0.5}, []float64{0.25, 0.5}, []float64{2, 1}},
+		{[]float64{0.5, 0.5}, []float64{0.5, 0.5}, nil},
+		{[]float64{0.5, 0.5}, []float64{0, 0.25}, []float64{1, 2}},
+		{[]float64{0, 0.5}, []float64{0.5, 0.5}, []float64{0, 1}},
+		{nil, []float64{0.5, 0.5}, nil}, // the last track's gains are not known
+		{[]float64{0.5}, []float64{0.5, 0.5}, nil},
+	} {
+		if got := joinFactors(c.last, c.now); !slices.Equal(got, c.want) {
+			t.Errorf("from %v to %v: got %v, want %v", c.last, c.now, got, c.want)
+		}
 	}
 }

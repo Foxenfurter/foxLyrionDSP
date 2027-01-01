@@ -58,12 +58,16 @@ func (ap *AudioProcessor) resampledSize(size int64, frameBytes int) int64 {
 // yet to come (0.8 ms of it at 96 kHz, 2.7 ms at 48 kHz), so it is held in the state saved for the next track, which
 // starts with it. That makes a gapless join seamless. If nothing follows, playOut sends it and plays the filters out.
 func (ap *AudioProcessor) resampleStage(in chan [][]float64, buffer int) chan [][]float64 {
-	if ap.Resampler == nil && !ap.gapless.note.ok {
+	lead := ap.gapless.lead
+	if ap.Resampler == nil && !ap.gapless.note.ok && lead == nil {
 		return in
 	}
 	out := make(chan [][]float64, buffer)
 	go func() {
 		defer close(out)
+		if len(lead) > 0 && len(lead[0]) > 0 {
+			out <- lead
+		}
 		for block := range in {
 			if ap.Resampler != nil {
 				block = ap.Resampler.Process(block)

@@ -493,6 +493,7 @@ func (ap *AudioProcessor) Initialize() error {
 	}
 	// Now get replaygain and compute channel gains, which may be needed for convolution depending on configuration
 	ap.PrepareChannelGains()
+	ap.joinGain()
 
 	// initialise encoder
 
@@ -1117,6 +1118,7 @@ func (ap *AudioProcessor) LoadDSPResiduals() error {
 		return nil // this track does not continue the last one
 	}
 
+	ap.gapless.gains, ap.gapless.dspTaken = cache.Gains, true
 	ap.Delay = cache.DelayBuffers
 	ap.crossfeedState = cache.CrossfeedState
 

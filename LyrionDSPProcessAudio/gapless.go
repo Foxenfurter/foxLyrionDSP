@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Foxenfurter/foxAudioLib/foxStreamResampler"
 )
 
 // LMS runs one engine per track, and an engine cannot see what comes before or after it. The plugin
@@ -74,6 +76,9 @@ type gaplessState struct {
 	note           gaplessNote        // as read at the start
 	last           *DSPResidualsCache // the last track's state, nil unless this track continues from it
 	resamplerTaken bool               // the resampler goes on from the last track
+	dspTaken       bool               // so do the delay and the convolvers
+	gains          []float64          // the last track's channel gains
+	lead           [][]float64        // the last track's final samples, sent before this track's
 	endOnce        sync.Once
 	hold           bool // decided at the end of the input: save the state for the next track
 }
@@ -101,16 +106,25 @@ func (ap *AudioProcessor) gaplessStart() {
 	}
 }
 
-// restoreResampler goes on from the last track's resampler, if it was resampled the same way.
+// restoreResampler goes on from the last track's resampler. If this track is resampled another way, or
+// not at all, the last track's resampler is made again to give up the samples it still holds.
 func (ap *AudioProcessor) restoreResampler(cache *DSPResidualsCache) {
-	if ap.Resampler == nil || cache.Resampler == nil {
+	g := &ap.gapless
+	g.gains = cache.Gains
+	if cache.Resampler == nil {
 		return
 	}
-	if err := ap.Resampler.SetState(cache.Resampler); err != nil {
-		ap.Logger.Debug(packageName + ": Resampler starts afresh: " + err.Error())
+	if ap.Resampler != nil && ap.Resampler.SetState(cache.Resampler) == nil {
+		g.resamplerTaken = true
 		return
 	}
-	ap.gapless.resamplerTaken = true
+	last, err := foxStreamResampler.FromState(cache.Resampler)
+	if err != nil {
+		ap.Logger.Debug(packageName + ": gapless: the last track's final samples are lost: " + err.Error())
+		return
+	}
+	g.lead = last.Flush()
+	ap.Logger.Debug(fmt.Sprintf("%s: gapless: the source rate changed, finishing the last track first: %d samples", packageName, len(g.lead[0])))
 }
 
 // canHold is true if the note says the next track can go on from this one: LMS gives both the same
@@ -170,6 +184,9 @@ func (ap *AudioProcessor) gaplessFrames() int {
 	}
 	if g.resamplerTaken {
 		frames += held
+	}
+	if g.lead != nil {
+		frames += len(g.lead[0])
 	}
 	if ap.canHold(g.note) {
 		return frames - held

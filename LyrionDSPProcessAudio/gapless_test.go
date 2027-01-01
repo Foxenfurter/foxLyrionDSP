@@ -230,23 +230,26 @@ func TestCanHold(t *testing.T) {
 		follows    int
 		this, next string
 		limit      int
+		mode       string
 		want       bool
 	}{
-		{1, cd, cd, 0, true},
-		{0, cd, "", 0, false},
-		{1, cd, "0:0", 0, true}, // not known
-		{1, cd, "", 0, true},
-		{1, cd, "96000:2", 0, false},
-		{1, cd, "44100:1", 0, false},
-		{1, "96000:2", "192000:2", 48000, true}, // both go to 48 kHz
-		{1, "96000:2", "192000:1", 48000, false},
+		{1, cd, cd, 0, "", true},
+		{0, cd, "", 0, "", false},
+		{1, cd, "0:0", 0, "", true}, // not known
+		{1, cd, "", 0, "", true},
+		{1, cd, "96000:2", 0, "", false},
+		{1, cd, "44100:1", 0, "", false},
+		{1, "96000:2", "192000:2", 48000, "", true}, // both go to 48 kHz
+		{1, cd, "192000:2", 96000, "fixed", true},
+		{1, cd, "96000:2", 192000, "highest", false},
+		{1, "96000:2", "192000:1", 48000, "", false},
 	} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "note")
 		os.WriteFile(path, []byte(note(0, c.follows, "", c.this, c.next)), 0644)
 		n := readGaplessNote(path)
-		ap := &AudioProcessor{Config: &LyrionDSPSettings.ClientConfig{}, Args: &LyrionDSPSettings.Arguments{MaxSampleRate: c.limit, OutputFormat: "FLC"}}
-		ap.ProcRate = outputRate(n.this.rate, c.limit, "FLC")
+		ap := &AudioProcessor{Config: &LyrionDSPSettings.ClientConfig{}, Args: &LyrionDSPSettings.Arguments{MaxSampleRate: c.limit, RateMode: c.mode, OutputFormat: "FLC"}}
+		ap.ProcRate = outputRate(n.this.rate, c.limit, "FLC", c.mode)
 		if got := ap.canHold(n); got != c.want {
 			t.Errorf("follows %d, %s then %s, limit %d: %v, want %v", c.follows, c.this, c.next, c.limit, got, c.want)
 		}

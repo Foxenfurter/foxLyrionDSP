@@ -191,6 +191,7 @@ type Arguments struct {
 	StartTime       time.Duration // Change to time.Duration for output
 	TrackURL        string        // Optional URL, saved with the DSP state so that only the track after this one uses it
 	MaxSampleRate   int           // Optional max sample rate supported by Player, for resampling if needed
+	RateMode        string        // How MaxSampleRate is used: match (default), highest or fixed, see resample.go
 	ReplayGain      *TrackGains   // Track's ReplayGain as supplied by the plugin, nil if not supplied
 	Debug           bool
 }
@@ -342,6 +343,8 @@ func parseArgs(args *Arguments) error {
 					return fmt.Errorf("invalid value for --maxsamplerate: %w", err)
 				}
 				args.MaxSampleRate = val
+			case "ratemode":
+				args.RateMode = value
 			case "replaygain":
 				gains, err := parseTrackGains(value)
 				if err != nil {

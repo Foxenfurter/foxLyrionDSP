@@ -9,20 +9,39 @@ import (
 	"github.com/Foxenfurter/foxAudioLib/foxStreamResampler"
 )
 
-const maxFlacRate = 384000
+// The highest rates for each output format
+const (
+	maxFlacRate = 384000
+	maxWavRate  = 768000
+)
 
 // outputRate returns the rate to process and send a source at: its own, unless the player
-// (playerMax, 0 if not limited) or the output format cannot take it.
+// or the user's choice (playerMax, 0 if not limited) or the output format does not allow it. Then it
+// is the highest one allowed that is 44.1 or 48 kHz doubled, whichever the source is a multiple of,
+// so that the conversion is a whole-number ratio. The plugin's Output.pm works it out the same way.
 func outputRate(sourceRate, playerMax int, format string) int {
-	rate := sourceRate
+	limit := maxWavRate
 	switch strings.ToUpper(format) {
 	case "MP3":
 		return foxAdapterEncoder.MP3SampleRate(sourceRate, playerMax)
 	case "FLC":
-		rate = min(rate, maxFlacRate)
+		limit = maxFlacRate
 	}
 	if playerMax > 0 {
-		rate = min(rate, playerMax)
+		limit = min(limit, playerMax)
+	}
+	if sourceRate <= limit {
+		return sourceRate
+	}
+	rate := 48000
+	if sourceRate%11025 == 0 {
+		rate = 44100
+	}
+	if rate > limit {
+		return limit
+	}
+	for rate*2 <= limit {
+		rate *= 2
 	}
 	return rate
 }

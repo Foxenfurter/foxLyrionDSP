@@ -154,6 +154,9 @@ func fmtGain(f *float64) string {
 // mergeChannels reads ap.ChannelGains directly.
 const targetPeakLevel = 0.891 // -1 dBfs ceiling
 
+// unknownSize is just under the 2 GB that sox, ffmpeg and others give as the size of a WAV they cannot measure
+const unknownSize = 0x7FFFE000
+
 func (ap *AudioProcessor) PrepareChannelGains() {
 	const functionName = "PrepareChannelGains"
 	errorText := fmt.Sprintf("%s:%s", packageName, functionName)
@@ -512,7 +515,9 @@ func (ap *AudioProcessor) Initialize() error {
 
 	// Size calculation is only relevant for uncompressed formats (WAV/PCM)
 	if outputFormat == "WAV" || outputFormat == "PCM" {
-		if ap.Decoder.Size != 0 {
+		// From 2 GB up, the size may be what a decoder writes when it does not know it. Scaled to another
+		// rate or depth it would pass for a real one, and the player would stop there
+		if ap.Decoder.Size != 0 && ap.Decoder.Size < unknownSize {
 			ap.Encoder.Size = int64(ap.Decoder.Size) * int64(ap.Args.OutBits) / int64(ap.Decoder.BitDepth)
 			frameBytes := ap.Args.OutBits / 8 * ap.Decoder.NumChannels
 			ap.Encoder.Size = ap.resampledSize(ap.Encoder.Size, frameBytes)

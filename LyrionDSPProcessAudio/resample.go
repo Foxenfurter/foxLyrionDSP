@@ -9,20 +9,72 @@ import (
 	"github.com/Foxenfurter/foxAudioLib/foxStreamResampler"
 )
 
-const maxFlacRate = 384000
+// The highest rates for each output format
+const (
+	maxFlacRate = 384000
+	maxWavRate  = 768000
+)
 
-// outputRate returns the rate to process and send a source at: its own, unless the player
-// (playerMax, 0 if not limited) or the output format cannot take it.
-func outputRate(sourceRate, playerMax int, format string) int {
-	rate := sourceRate
-	switch strings.ToUpper(format) {
-	case "MP3":
+// The values of --ratemode. Any other is rateMatch
+const (
+	rateMatch   = "match"   // the source's rate where possible
+	rateHighest = "highest" // the highest multiple of the source's 44.1 or 48 kHz that the player takes
+	rateFixed   = "fixed"   // --maxsamplerate for every track
+)
+
+// outputRate returns the rate to process and send a source at. The plugin's Output.pm works it out the same way.
+func outputRate(sourceRate, maxRate int, format, mode string) int {
+	// without a rate from the plugin there is nothing to go up to
+	if maxRate > 0 {
+		switch mode {
+		case rateHighest:
+			if !strings.EqualFold(format, "MP3") {
+				return familyRate(sourceRate, rateLimit(maxRate, format))
+			}
+		case rateFixed:
+			return matchRate(maxRate, 0, format)
+		}
+	}
+	return matchRate(sourceRate, maxRate, format)
+}
+
+// matchRate returns the source's own rate, unless the player (playerMax, 0 if not limited) or the output format
+// does not allow it. Then it is the highest one allowed in the source's family.
+func matchRate(sourceRate, playerMax int, format string) int {
+	if strings.EqualFold(format, "MP3") {
 		return foxAdapterEncoder.MP3SampleRate(sourceRate, playerMax)
-	case "FLC":
-		rate = min(rate, maxFlacRate)
+	}
+	limit := rateLimit(playerMax, format)
+	if sourceRate <= limit {
+		return sourceRate
+	}
+	return familyRate(sourceRate, limit)
+}
+
+// rateLimit is the highest rate that the player and the output format both take
+func rateLimit(playerMax int, format string) int {
+	limit := maxWavRate
+	if strings.EqualFold(format, "FLC") {
+		limit = maxFlacRate
 	}
 	if playerMax > 0 {
-		rate = min(rate, playerMax)
+		limit = min(limit, playerMax)
+	}
+	return limit
+}
+
+// familyRate is the highest rate up to limit that is 44.1 or 48 kHz doubled, whichever the source is a multiple
+// of, so that the conversion is a whole-number ratio
+func familyRate(sourceRate, limit int) int {
+	rate := 48000
+	if sourceRate%11025 == 0 {
+		rate = 44100
+	}
+	if rate > limit {
+		return limit
+	}
+	for rate*2 <= limit {
+		rate *= 2
 	}
 	return rate
 }
@@ -30,7 +82,7 @@ func outputRate(sourceRate, playerMax int, format string) int {
 // setupResampler sets ProcRate and, if the source is at another rate, the resampler that takes it
 // there ahead of the DSP. The filter is flat to 40 kHz, or to 91% of the band at 48 kHz and below.
 func (ap *AudioProcessor) setupResampler() error {
-	ap.ProcRate = outputRate(ap.Decoder.SampleRate, ap.Args.MaxSampleRate, ap.Args.OutputFormat)
+	ap.ProcRate = outputRate(ap.Decoder.SampleRate, ap.Args.MaxSampleRate, ap.Args.OutputFormat, ap.Args.RateMode)
 	if ap.ProcRate == ap.Decoder.SampleRate {
 		return nil
 	}

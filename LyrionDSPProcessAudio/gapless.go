@@ -137,7 +137,7 @@ func (ap *AudioProcessor) canHold(n gaplessNote) bool {
 		return true
 	}
 	sameChannels := n.next.matches(trackFormat{channels: n.this.channels})
-	return sameChannels && outputRate(n.next.rate, ap.Args.MaxSampleRate, ap.Args.OutputFormat) == ap.ProcRate
+	return sameChannels && outputRate(n.next.rate, ap.Args.MaxSampleRate, ap.Args.OutputFormat, ap.Args.RateMode) == ap.ProcRate
 }
 
 // endHold decides, once, whether the state is kept for a next track. First called at the end of the input.
